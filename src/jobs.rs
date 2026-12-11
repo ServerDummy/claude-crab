@@ -127,10 +127,17 @@ pub fn status_md(when: &str) -> String {
 /// The main chat as markdown, Claude Code style ("> question", then the reply), and the latest question.
 pub fn transcript() -> (String, String) {
     let mut items = HISTORY.lock().unwrap().clone();
-    if let Some((q, a, true)) = with(0, |j| (j.question.clone(), j.answer.clone(), j.running)) { items.push((q, a)) }
+    let mut running = false;
+    if let Some((q, a, true)) = with(0, |j| (j.question.clone(), j.answer.clone(), j.running)) { items.push((q, a)); running = true }
     let last = items.last().map(|(q, _)| q.clone()).unwrap_or_default();
-    (format_transcript(&items), last)
+    let mut t = format_transcript(&items);
+    // Text already came in but the reply isn't done (tools running): say so.
+    if running && !items.last().map(|(_, a)| crate::split_marker(a).0.trim().is_empty()).unwrap_or(true) { t += WORKING_NOTE }
+    (t, last)
 }
+
+/// Appended to a reply that has streamed some text but is still running.
+pub const WORKING_NOTE: &str = "\n\n*Working\u{2026}*";
 
 fn format_transcript(items: &[(String, String)]) -> String {
     if items.is_empty() { return "*Ask anything below.*".into() }

@@ -1501,9 +1501,9 @@ unsafe fn render_answer() {
     let (shown, last_q) = if VIEW.get() == 0 {
         jobs::transcript()
     } else {
-        let a = jobs::with(VIEW.get(), |j| j.answer.clone()).unwrap_or_default();
+        let (a, running) = jobs::with(VIEW.get(), |j| (j.answer.clone(), j.running)).unwrap_or_default();
         let a = split_marker(&a).0;
-        (if a.trim().is_empty() { "*Thinking\u{2026}*".to_string() } else { a.to_string() }, String::new())
+        (if a.trim().is_empty() { "*Thinking\u{2026}*".to_string() } else if running { a.to_string() + jobs::WORKING_NOTE } else { a.to_string() }, String::new())
     };
     let shown = shown.as_str();
     let palette = if LIGHT.load(Ordering::Relaxed) {
@@ -1622,7 +1622,7 @@ unsafe fn speak_more(done: bool) {
 }
 
 /// Opens Crab Studio on project `name` (made if new; None = just the window). Starts its server if needed, asks
-/// an open Studio window to switch tabs, and opens the window (Edge app mode: no browser chrome) if none is open.
+/// an open Studio window to switch tabs, and opens the window (Chrome app mode: no tabs or address bar) if none is open.
 fn open_studio(name: Option<String>) {
     std::thread::spawn(move || {
         use std::io::{Read, Write};
@@ -1654,7 +1654,7 @@ fn open_studio(name: Option<String>) {
             let win = FindWindowW(null(), w("Crab Studio").as_ptr());
             if clients == 0 || win.is_null() {
                 let args = w(&format!("--app=http://127.0.0.1:{STUDIO_PORT}/ --window-size=1180,820"));
-                ShellExecuteW(null_mut(), w("open").as_ptr(), w("msedge.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+                ShellExecuteW(null_mut(), w("open").as_ptr(), w("chrome.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
             } else {
                 ShowWindow(win, SW_RESTORE);
                 SetForegroundWindow(win);
