@@ -10,6 +10,17 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The main chat's open reply stream, so Esc / Ctrl+Enter can cut it off.
+static MAIN: std::sync::Mutex<Option<TcpStream>> = std::sync::Mutex::new(None);
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stops the main chat's reply now: the socket closes, so the read in ask() ends at once.
+pub fn cancel() {
+    if let Some(s) = MAIN.lock().unwrap().take() {
+        CANCELLED.store(true, std::sync::atomic::Ordering::Release);
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+}
 const AGENT_MODEL: &str = "openclaw/crab";
 /// Long enough for real multi-step tasks on the PC, short enough that the crab isn't stuck "thinking" forever.
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -31,7 +42,8 @@ pub fn gateway_up(port: u16) -> bool { TcpStream::connect_timeout(&addr(port), D
 /// Asks the agent; `on_text` gets each piece of the reply as it streams in. Returns Err(message) on failure.
 /// `session` keeps one conversation going, so follow-up questions have context.
 /// `model` overrides the agent's model for this turn (same conversation), e.g. a fast model for first replies.
-pub fn ask(question: &str, session: &str, model: Option<&str>, mut on_text: impl FnMut(&str)) -> Result<(), String> {
+/// `cancellable`: this is the main chat's turn, which cancel() can stop.
+pub fn ask(question: &str, session: &str, model: Option<&str>, cancellable: bool, mut on_text: impl FnMut(&str)) -> Result<(), String> {
     let Some((port, token)) = gateway() else {
         return claude_p(question).map(|a| on_text(&a));
     };
@@ -57,6 +69,10 @@ pub fn ask(question: &str, session: &str, model: Option<&str>, mut on_text: impl
         body.len()
     )
     .map_err(|e| e.to_string())?;
+    if cancellable {
+        CANCELLED.store(false, std::sync::atomic::Ordering::Release);
+        *MAIN.lock().unwrap() = s.try_clone().ok();
+    }
     // Watchdog: closes the socket at MAX_TURN so the read always ends and the "thinking" state always clears.
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -72,6 +88,10 @@ pub fn ask(question: &str, session: &str, model: Option<&str>, mut on_text: impl
     let r = parse_sse(BufReader::new(s), &mut on_text);
     let _ = stop_tx.send(());
     let r = if timed_out.load(std::sync::atomic::Ordering::Acquire) { Err("the agent took too long; stopped waiting (it may still be working)".into()) } else { r };
+    if cancellable {
+        MAIN.lock().unwrap().take();
+        if CANCELLED.swap(false, std::sync::atomic::Ordering::AcqRel) { return Err("stopped".into()) }
+    }
     r
 }
 
@@ -162,4 +182,3 @@ mod tests {
         assert!(run("").0.is_err());
     }
 }
-

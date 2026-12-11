@@ -44,11 +44,19 @@ pub fn remove(id: u64) {
     if id != 0 { JOBS.lock().unwrap().retain(|j| j.id != id) }
 }
 
-pub fn remember_exchange(q: &str, a: &str) {
+/// `keep`: how many recent exchanges to hold.
+pub fn remember_exchange(q: &str, a: &str, keep: usize) {
     let mut h = HISTORY.lock().unwrap();
     h.push((q.to_string(), a.to_string()));
-    let extra = h.len().saturating_sub(8);
+    let extra = h.len().saturating_sub(keep);
     h.drain(..extra);
+}
+
+/// Puts `h` in as the chat (Clear passes an empty one) and returns the old one. The reply box starts empty.
+pub fn swap_history(h: Vec<(String, String)>) -> Vec<(String, String)> {
+    EARLIER.lock().unwrap().clear();
+    with(0, |j| { j.question.clear(); j.answer.clear(); j.unread = false });
+    std::mem::replace(&mut *HISTORY.lock().unwrap(), h)
 }
 
 pub fn agent_finished(q: &str, a: &str) { RESULTS.lock().unwrap().push((clip(q, 200), clip(a, 1500))) }
@@ -157,7 +165,7 @@ mod tests {
 
     #[test]
     fn new_thread_moves_history_to_a_hint() {
-        remember_exchange("old question", "old answer");
+        remember_exchange("old question", "old answer", 8);
         new_thread();
         assert!(transcript().0.starts_with("*Ask anything") || !transcript().0.contains("old question"));
         let n = earlier_note();

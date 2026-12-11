@@ -8,6 +8,8 @@ mod extras;
 mod jobs;
 mod life;
 mod md;
+mod projects;
+mod voice;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -82,15 +84,23 @@ fn usage_texts(u: &Usage) -> Vec<String> {
 }
 static PART_PENDING: AtomicBool = AtomicBool::new(false); // coalesces streamed pieces into one repaint
 static CONTEXT: Mutex<String> = Mutex::new(String::new()); // what the user was looking at when they summoned the crab
-static SPEAK: AtomicBool = AtomicBool::new(false); // read replies aloud (right-click > Speak replies)
+static SPEAK: AtomicBool = AtomicBool::new(false); // read typed replies aloud too (right-click > Speak typed replies)
+static VOICE_TURN: AtomicBool = AtomicBool::new(false); // this reply answers "Hey Claude": say it out loud
+/// A message sent while a reply was still coming: (text, typed in the popup, spoken). Sent when that reply ends.
+static QUEUED: Mutex<Option<(String, bool, bool)>> = Mutex::new(None);
+fn speaks() -> bool { SPEAK.load(Ordering::Relaxed) || VOICE_TURN.load(Ordering::Relaxed) }
 const SETTINGS_KEY: &str = "Software\\ClaudeCrab";
 const WM_WAKE: u32 = WM_APP + 3; // heard "Hey Claude": open the box, listening
 const WM_WAKE_ASK: u32 = WM_APP + 5; // heard the question that followed (in WAKE_TEXT); empty = heard nothing
 static WAKE_TEXT: Mutex<String> = Mutex::new(String::new());
+const STUDIO_PORT: u16 = 43217; // Crab Studio, the Claude Code project window (studio\server.py)
+const FLY_ALPHA: u8 = 242; // the chat window is a touch see-through
+const SPEAK_LIMIT: usize = 1500; // stop reading a long reply aloud after this many characters
 const WM_AGENT: u32 = WM_APP + 4; // a background agent started
 const WM_BOOT: u32 = WM_APP + 6; // startup systems check finished (text in BOOT_TEXT)
 const WM_HEAR: u32 = WM_APP + 9; // the voice listener: 0 false alarm, 1 that sounded like his name
 const WM_SKY: u32 = WM_APP + 8; // weather mood fetched (wparam = Sky as usize + 1)
+const WAKE_TIMER: usize = 4; // heard the question: send it after a short look
 const ANIM_TIMER: usize = 3; // 15 ms while something is animating
 const PING_JOB: u64 = u64::MAX; // bubble ids that aren't jobs
 const CLIP_JOB: u64 = u64::MAX - 1;
@@ -102,15 +112,34 @@ static LAST_TURN: Mutex<Option<std::time::Instant>> = Mutex::new(None); // for w
 const WARM_NOTE: &str = "[warm-up ping: the user just opened the taskbar crab and is about to ask something. Reply with only: ok]";
 static WAKE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 // First reply comes from a fast model; it hands hard tasks to the strong one, in the same conversation.
-const FAST_MODEL: &str = "anthropic/claude-haiku-5-5";
 const SMART_MODEL: &str = "anthropic/claude-opus-5-5";
 const ESCALATE: &str = "[[escalate]]";
-const FAST_NOTE: &str = "[fast mode: answer directly if this is simple: a quick fact, a short reply, or one or two quick \
-actions on the PC. If it needs deep reasoning, careful analysis, writing code, reading long files, or many steps, don't \
-use any tools: reply with one short line saying what you'll do, then end with [[escalate]]; a background agent on a \
-stronger model then does the work while you stay free to chat. If the user asks about background work, answer from \
-the notes about it. For live info (weather, time, news, prices, what's on screen) check with a tool first; for \
-weather, wttr.in finds the location from the IP. Never say you don't know without checking.]";
+const FAST_NOTE: &str = "[from the taskbar crab, a tiny popup. Be yourself, and short: one to three sentences unless he \
+asks for detail. If this is a long job (building something, writing a lot of \
+code, long research), say in a line what you'll do and end with [[escalate]]: a background agent does it while the chat \
+stays free. For live info (weather, news, prices, what's on screen) check with a tool first.]";
+/// Added when he asked out loud: the reply is read aloud.
+const VOICE_NOTE: &str = "[he said this out loud and hears your reply spoken: one or two sentences, plain words, no \
+markdown, lists or links. A [laugh], [chuckle] or [sigh] is fine where it's natural, rarely.]";
+
+/// config.json next to the exe: {"model": ..., "voice": ...}. Written with the defaults on first run.
+fn config(key: &str, default: &str) -> String {
+    let path = data_path("config.json");
+    if !path.exists() {
+        let _ = std::fs::write(&path, format!("{{\n  \"model\": \"{SMART_MODEL}\",\n  \"voice\": \"am_puck\"\n}}\n"));
+    }
+    let cfg: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    cfg[key].as_str().filter(|v| !v.is_empty()).unwrap_or(default).to_string()
+}
+
+/// The chat's model (config "model"), read once.
+fn chat_model() -> String {
+    static M: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    M.get_or_init(|| config("model", SMART_MODEL)).clone()
+}
+
+/// Kokoro voice (config "voice"), e.g. am_puck, af_bella, am_michael, bm_george.
+fn voice_name() -> String { config("voice", "am_puck") }
 const MAX_MINIS: i32 = 3; // mini crabs drawn; more agents than that still run
 fn agent_note(line: &str) -> String {
     format!("[you are a background agent started from the taskbar crab; the main assistant keeps chatting with the user \
@@ -195,6 +224,10 @@ thread_local! {
     static INSTANCE_LOCK: Cell<HANDLE> = Cell::new(null_mut());
     static TASKBAR_CREATED: Cell<u32> = Cell::new(0);
     static WORKING: Cell<bool> = Cell::new(false);
+    static VOICED: Cell<bool> = Cell::new(false); // the next submit is a spoken question
+    // Conversation mode: after a spoken reply, he can answer back without "Hey Claude". 1 = waiting for the voice
+    // to finish; then the frame the follow-up window closes.
+    static FOLLOW: Cell<u32> = Cell::new(0);
     static QUITTING: Cell<bool> = Cell::new(false); // user chose Quit: don't come back on WM_DESTROY
     static VIEW: Cell<u64> = Cell::new(0); // which job the popup shows: 0 = main chat, else a background agent
     static LISTENING: Cell<bool> = Cell::new(false); // after "Hey Claude", waiting for the spoken question
@@ -219,6 +252,9 @@ thread_local! {
     static WATCH_UNTIL: Cell<u32> = Cell::new(0); // a reminder went off: tap the watch
     // Animations (wall-clock, so they stay quick whatever the tick rate).
     static FLY_ANIM: Cell<Option<std::time::Instant>> = Cell::new(None);
+    static FLY_CLOSE: Cell<Option<std::time::Instant>> = Cell::new(None); // closing: fade + drop, then hide
+    static AVATAR: Cell<Option<(life::Outfit, std::time::Instant)>> = Cell::new(None); // last Telegram photo sent
+    static SPOKEN: Cell<usize> = Cell::new(0); // how much of the main reply (speakable text) has gone to the voice
     static BUBBLE_AT: Cell<Option<std::time::Instant>> = Cell::new(None);
     static HOP_AT: Cell<Option<std::time::Instant>> = Cell::new(None);
     static BOOT_AT: Cell<Option<std::time::Instant>> = Cell::new(None);
@@ -479,18 +515,30 @@ fn ease_out(p: f32) -> f32 { 1.0 - (1.0 - p).powi(3) }
 unsafe fn anim_step() {
     let fly = FLY.get();
     if let Some(t0) = FLY_ANIM.get() {
-        let p = (t0.elapsed().as_secs_f32() * 1000.0 / 140.0).min(1.0);
-        let e = ease_out(p);
-        SetLayeredWindowAttributes(fly, 0, (255.0 * e) as u8, LWA_ALPHA);
+        // Open: rises 24 px with a slight overshoot while fading in.
+        let p = (t0.elapsed().as_secs_f32() * 1000.0 / 190.0).min(1.0);
+        let (c1, c3) = (1.3f32, 2.3f32);
+        let back = 1.0 + c3 * (p - 1.0).powi(3) + c1 * (p - 1.0).powi(2); // ease-out-back
+        SetLayeredWindowAttributes(fly, 0, (FLY_ALPHA as f32 * ease_out(p)) as u8, LWA_ALPHA);
         let mut r: RECT = zeroed();
         GetWindowRect(fly, &mut r);
-        let y = FLY_BOTTOM.get() - (r.bottom - r.top) + (px(18.0) as f32 * (1.0 - e)) as i32;
+        let y = FLY_BOTTOM.get() - (r.bottom - r.top) + (px(24.0) as f32 * (1.0 - back)) as i32;
         SetWindowPos(fly, null_mut(), r.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if p >= 1.0 { FLY_ANIM.set(None) }
     }
+    if let Some(t0) = FLY_CLOSE.get() {
+        // Close: quick fade while sinking 14 px, then hide.
+        let p = (t0.elapsed().as_secs_f32() * 1000.0 / 130.0).min(1.0);
+        let e = p * p;
+        SetLayeredWindowAttributes(fly, 0, (FLY_ALPHA as f32 * (1.0 - e)) as u8, LWA_ALPHA);
+        let mut r: RECT = zeroed();
+        GetWindowRect(fly, &mut r);
+        SetWindowPos(fly, null_mut(), r.left, FLY_BOTTOM.get() - (r.bottom - r.top) + (px(14.0) as f32 * e) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if p >= 1.0 { FLY_CLOSE.set(None); ShowWindow(fly, SW_HIDE); }
+    }
     let bar_busy = progress(&BUBBLE_AT, 160.0).is_some() || progress(&HOP_AT, 260.0).is_some() || progress(&BOOT_AT, 900.0).is_some() || progress(&OUTFIT_AT, 380.0).is_some();
     InvalidateRect(BAR.get(), null(), 0);
-    if !bar_busy && FLY_ANIM.get().is_none() { KillTimer(BAR.get(), ANIM_TIMER); }
+    if !bar_busy && FLY_ANIM.get().is_none() && FLY_CLOSE.get().is_none() { KillTimer(BAR.get(), ANIM_TIMER); }
 }
 
 /// Little extras on the main crab: weather, gaming shades, a hot CPU, late-night sleepiness.
@@ -757,12 +805,20 @@ unsafe fn paint(h: HWND) {
         SelectObject(mdc, BOLD.get());
         SetTextColor(mdc, ORANGE);
         DrawTextW(mdc, w("\u{273B}").as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-        let mut qr = RECT { left: px(34.0), top: px(8.0), right: rc.right - px(16.0), bottom: px(32.0) };
         SelectObject(mdc, FONT.get());
-        SetTextColor(mdc, t.hint);
         let (q, running) = jobs::with(VIEW.get(), |j| (j.question.clone(), j.running)).unwrap_or_default();
-        let q = if VIEW.get() == 0 { "Claude  \u{00B7}  Esc or Copilot key to close".to_string() } else { format!("Agent \u{00B7} {q}") };
-        DrawTextW(mdc, w(&q).as_ptr(), -1, &mut qr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if VIEW.get() == 0 {
+            // "Claude ▾" opens the projects dropdown (Studio); "Clear" empties the chat.
+            // Styled like the "Clear" button (Fluent icon + muted label) so the header buttons match.
+            let tr = fly_title_rect(rc);
+            icon_text(mdc, tr.left, tr.right, tr, "\u{E8B7}", "Projects \u{25BE}", t.hint); // folder
+            let cr = fly_clear_rect(rc);
+            icon_text(mdc, cr.left + px(6.0), cr.right, cr, "\u{E74D}", "Clear", t.hint); // trash can
+        } else {
+            let mut qr = RECT { left: px(34.0), top: px(8.0), right: rc.right - px(16.0), bottom: px(32.0) };
+            SetTextColor(mdc, t.hint);
+            DrawTextW(mdc, w(&format!("Agent \u{00B7} {q}")).as_ptr(), -1, &mut qr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
         if running {
             let (l, r) = (px(16.0), rc.right - px(16.0));
             let (a, b) = segment(FRAME.get(), r - l);
@@ -790,14 +846,41 @@ unsafe fn paint(h: HWND) {
     EndPaint(h, &ps);
 }
 
+/// Conversation mode, run every frame: once the spoken reply has finished, open an 8 s window in which wake.ps1
+/// takes anything said (no "Hey Claude") as the next question, with the crab's ears up; close it after.
+unsafe fn follow_up_tick() {
+    let f = FOLLOW.get();
+    if f == 0 { return }
+    let path = data_path("followup.txt");
+    if f == 1 {
+        if !voice::idle() { return }
+        let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64 + 8000).unwrap_or(0);
+        let _ = std::fs::write(&path, until.to_string());
+        FOLLOW.set(FRAME.get() + 8000 / TICK_MS + 1);
+        LISTENING.set(true);
+        InvalidateRect(EDIT.get(), null(), 1);
+    } else if FRAME.get() >= f || WORKING.get() {
+        end_follow_up();
+    }
+}
+
+/// Closes the follow-up window (time's up, he typed, or a new question went in).
+unsafe fn end_follow_up() {
+    if FOLLOW.replace(0) == 0 { return }
+    let _ = std::fs::remove_file(data_path("followup.txt"));
+    if !WORKING.get() && LISTENING.replace(false) { InvalidateRect(EDIT.get(), null(), 1); }
+}
+
 unsafe fn tick() {
     let f = FRAME.get() + 1;
     FRAME.set(f);
+    follow_up_tick();
     if jobs::with(VIEW.get(), |j| j.running).unwrap_or(false) && IsWindowVisible(FLY.get()) != 0 {
         let hdr = RECT { left: 0, top: px(FLY_TOP_PAD) - px(8.0), right: px(FLY_W), bottom: px(FLY_TOP_PAD) };
         InvalidateRect(FLY.get(), &hdr, 0); // animate the progress line only
     }
     if f % 62 == 0 { pings() }
+    if f % 750 == 300 { update_avatar() } // ~1 min
     if f % 11_250 == 125 { poll_calendar() } // every 15 min (first ~10 s after start)
     if f % 22_500 == 60 { poll_sky() } // every 30 min
     if f % 3750 == 0 { install_hook() } // ~5 min: Windows silently drops LL hooks after a stall (e.g. resume)
@@ -890,7 +973,7 @@ fn warm_up() {
     *last = Some(std::time::Instant::now());
     drop(last);
     let s = session();
-    std::thread::spawn(move || { let _ = ask::ask(WARM_NOTE, &s, Some(FAST_MODEL), |_| {}); });
+    std::thread::spawn(move || { let _ = ask::ask(WARM_NOTE, &s, Some(&chat_model()), false, |_| {}); });
 }
 
 /// "Online · gateway ✓ · voice ✓ · 12% used", shown once the crab has assembled.
@@ -953,6 +1036,9 @@ unsafe fn pings() {
         if away { MISSED.with_borrow_mut(|v| v.push(m.clone())) }
         ping = ping.or(Some((m, String::new())));
     }
+    // Back at the keyboard: warm the chat now. A cold first turn takes ~12 s, and warming only when the popup
+    // opens left the question queued behind the warm-up. warm_up() skips it if a turn ran in the last 5 min.
+    if WAS_AWAY.get() && !away && !WORKING.get() { warm_up() }
     // Back at the keyboard: what happened meanwhile, as a finished "agent" you can open.
     if WAS_AWAY.replace(away) && !away {
         let missed = MISSED.with_borrow_mut(std::mem::take);
@@ -1260,13 +1346,14 @@ unsafe fn show_job(id: u64) { show_job_with(id, true) }
 /// `activate` false: the window appears without taking the keyboard from what you're doing.
 unsafe fn show_job_with(id: u64, activate: bool) {
     let Some(has) = jobs::with(id, |j| { j.unread = false; j.running || !j.answer.is_empty() }) else { return };
-    if !has { return }
+    if !has && id != 0 { return } // the main chat can open empty (a new project)
     if VIEW.get() != id { retire_viewed() }
     VIEW.set(id);
     render_answer();
     InvalidateRect(FLY.get(), null(), 0);
-    if IsWindowVisible(FLY.get()) == 0 {
-        SetLayeredWindowAttributes(FLY.get(), 0, 0, LWA_ALPHA); // fades and slides up (~140 ms)
+    let closing = FLY_CLOSE.take().is_some();
+    if IsWindowVisible(FLY.get()) == 0 || closing {
+        SetLayeredWindowAttributes(FLY.get(), 0, 0, LWA_ALPHA); // fades and rises (~190 ms)
         ShowWindow(FLY.get(), SW_SHOWNOACTIVATE);
         animate(&FLY_ANIM);
         anim_step();
@@ -1278,7 +1365,9 @@ unsafe fn show_answer() { show_job(0) }
 
 /// The chat panel stays open (so files can be dragged in from Explorer) until Esc, the Copilot key or the crab.
 unsafe fn hide_fly() {
-    ShowWindow(FLY.get(), SW_HIDE);
+    if FLY_CLOSE.get().is_some() || IsWindowVisible(FLY.get()) == 0 { return }
+    FLY_ANIM.set(None);
+    animate(&FLY_CLOSE); // fades out, then hides
     FLY_HIDDEN_AT.set(FRAME.get());
     retire_viewed();
 }
@@ -1299,15 +1388,32 @@ unsafe fn submit(from_popup: bool) {
     let e = if from_popup { FLY_INPUT.get() } else { EDIT.get() };
     let n = GetWindowTextLengthW(e);
     let files = std::mem::take(&mut *ATTACH.lock().unwrap());
+    if WORKING.get() && n > 0 && files.is_empty() {
+        // Busy: line it up for when this reply ends (a spoken one cuts the reply off instead).
+        let mut buf = vec![0u16; n as usize + 1];
+        GetWindowTextW(e, buf.as_mut_ptr(), n + 1);
+        let q = String::from_utf16_lossy(&buf[..n as usize]);
+        SetWindowTextW(e, w("").as_ptr());
+        let voiced = VOICED.replace(false);
+        set_bubble(0, format!("Up next \u{00B7} {}", gist(&q)), FRAME.get() + 160);
+        *QUEUED.lock().unwrap() = Some((q, from_popup, voiced));
+        if voiced { interrupt() }
+        return;
+    }
     if WORKING.get() || (n == 0 && files.is_empty()) {
         *ATTACH.lock().unwrap() = files;
         return;
     }
+    VOICE_TURN.store(VOICED.replace(false), Ordering::Relaxed); // typed: text only; "Hey Claude": out loud
     LISTENING.set(false);
     let mut buf = vec![0u16; n as usize + 1];
     GetWindowTextW(e, buf.as_mut_ptr(), n + 1);
     let q = String::from_utf16_lossy(&buf[..n as usize]);
     SetWindowTextW(e, w("").as_ptr());
+    voice::stop(); // a new question cuts the crab off mid-sentence
+    SPOKEN.set(0);
+    // "start a project working on X", "open the X project": opens Crab Studio on it.
+    let project_reply = if files.is_empty() { projects::parse(&q).map(|c| project_command(c)) } else { None };
     layout_fly_input(); // drop the attachment chip
     let label = if files.is_empty() { q.clone() } else { format!("{} \u{00B7} {q}", attach_label(&files)) };
     jobs::with(0, |j| {
@@ -1335,10 +1441,10 @@ unsafe fn submit(from_popup: bool) {
     std::thread::spawn(move || {
         let post = |m, id: u64| unsafe { PostMessageW(bar as HWND, m, id as usize, 0) };
         // Time, date, weather, volume, lock: answered right here, no model round trip.
-        let local = reminder.map(|(due, what)| {
+        let local = project_reply.or_else(|| reminder.map(|(due, what)| {
             life::add_reminder(&data_path("reminders.tsv"), due, &format!("Reminder: {what}"), "");
             format!("Okay, I'll remind you at {}.", life::clock_at(due, off))
-        });
+        }));
         if let Some(a) = local.or_else(|| quick.and_then(extras::run)) {
             jobs::with(0, |j| j.answer = a);
             finish(0, Ok(()), &label);
@@ -1357,7 +1463,7 @@ unsafe fn submit(from_popup: bool) {
                 if !PART_PENDING.swap(true, Ordering::AcqRel) { post(WM_ANSWER_PART, id); }
             }
         };
-        let result = ask::ask(&format!("{notes}{msg}\n\n{FAST_NOTE}"), &sess, Some(FAST_MODEL), stream_into(0));
+        let result = ask::ask(&format!("{notes}{msg}\n\n{FAST_NOTE}{}", if VOICE_TURN.load(Ordering::Relaxed) { VOICE_NOTE } else { "" }), &sess, Some(&chat_model()), true, stream_into(0));
         let answer = jobs::with(0, |j| j.answer.clone()).unwrap_or_default();
         let (line, escalate) = split_marker(&answer);
         let line = line.to_string();
@@ -1368,7 +1474,7 @@ unsafe fn submit(from_popup: bool) {
             let id = jobs::new_agent(&label);
             post(WM_AGENT, id);
             let task = format!("{recap}{msg}\n\n{}", agent_note(&line));
-            let r = ask::ask(&task, &format!("{sess}-agent-{id}"), Some(SMART_MODEL), stream_into(id));
+            let r = ask::ask(&task, &format!("{sess}-agent-{id}"), Some(SMART_MODEL), false, stream_into(id));
             finish(id, r, &label);
             post(WM_ANSWER, id);
         }
@@ -1376,13 +1482,14 @@ unsafe fn submit(from_popup: bool) {
             let answer = jobs::with(id, |j| {
                 if let Err(e) = &r {
                     if !j.answer.is_empty() { j.answer.push_str("\n\n") }
-                    j.answer.push_str(&format!("**Couldn't finish:** {e}"));
+                    if e == "stopped" { j.answer.push_str("_(stopped)_") }
+                    else { j.answer.push_str(&format!("**Couldn't finish:** {e}")) }
                 }
                 j.answer = split_marker(&j.answer).0.to_string();
                 j.answer.clone()
             });
             if let Some(a) = answer {
-                if id == 0 { jobs::remember_exchange(label, &a) } else { jobs::agent_finished(label, &a) }
+                if id == 0 { jobs::remember_exchange(label, &a, 8) } else { jobs::agent_finished(label, &a) }
             }
         }
     });
@@ -1427,6 +1534,7 @@ unsafe fn render_answer() {
 
 /// More of a reply streamed in. With the popup closed, a short main reply stays beside the crab.
 unsafe fn on_part(id: u64) {
+    if id == 0 { speak_more(false) } // read it out sentence by sentence as it streams in
     if IsWindowVisible(FLY.get()) != 0 {
         if VIEW.get() == id || id == 0 && VIEW.get() == 0 { return render_answer() }
         return PART_PENDING.store(false, Ordering::Release);
@@ -1475,12 +1583,173 @@ unsafe fn on_done(id: u64) {
     }
     InvalidateRect(FLY.get(), null(), 0); // drop the progress line
     if id == 0 { WAVE_UNTIL.set(FRAME.get() + 24) }
-    if let Some(t) = text {
-        if SPEAK.load(Ordering::Relaxed) && !t.is_empty() { speak(&t) }
+    if id == 0 {
+        if let Some((q, popup, voiced)) = QUEUED.lock().unwrap().take() {
+            let e = if popup { FLY_INPUT.get() } else { EDIT.get() };
+            SetWindowTextW(e, w(&q).as_ptr());
+            VOICED.set(voiced);
+            submit(popup);
+            return;
+        }
+    }
+    if id == 0 && VOICE_TURN.load(Ordering::Relaxed) && !setting("FollowUpOff") && text.as_deref().is_some_and(|t| !t.contains("_(stopped)_")) {
+        FOLLOW.set(1); // once he's done talking, listen for an answer
+    }
+    if let Some(t) = text.filter(|t| !t.is_empty() && if id == 0 { speaks() } else { SPEAK.load(Ordering::Relaxed) }) {
+        if !voice::ready() { speak(&t) } // no neural voice installed: the Windows voice reads it at the end
+        else if id == 0 { speak_more(true) }
+        else { for s in voice::sentences(&voice::speakable(&gist(&t)), true).0 { voice::say(&s); } }
     }
 }
+
+/// Stops the reply in progress (Esc, or "Hey Claude" mid-reply) and the voice with it.
+fn interrupt() {
+    ask::cancel();
+    voice::stop();
+}
+
+/// Sends the main reply's newly finished sentences to the voice. `done`: the rest too.
+unsafe fn speak_more(done: bool) {
+    if !speaks() || !voice::ready() { return }
+    let a = jobs::with(0, |j| j.answer.clone()).unwrap_or_default();
+    let a = if done { split_marker(&a).0 } else { a.split("[[").next().unwrap_or("") }; // never say the marker
+    let sp = voice::speakable(a);
+    let from = SPOKEN.get();
+    if from >= SPEAK_LIMIT || from > sp.len() || !sp.is_char_boundary(from) { return }
+    let (v, used) = voice::sentences(&sp[from..], done);
+    SPOKEN.set(from + used);
+    for s in v { voice::say(&s); }
+}
+
+/// Opens Crab Studio on project `name` (made if new; None = just the window). Starts its server if needed, asks
+/// an open Studio window to switch tabs, and opens the window (Edge app mode: no browser chrome) if none is open.
+fn open_studio(name: Option<String>) {
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpStream};
+        let dir = data_path("studio");
+        let addr = SocketAddr::from(([127, 0, 0, 1], STUDIO_PORT));
+        let up = || TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok();
+        if !up() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("server.py"), include_str!("studio/server.py"));
+            let _ = std::fs::write(dir.join("index.html"), include_str!("studio/index.html"));
+            use std::os::windows::process::CommandExt;
+            // Not tied to the crab: Studio keeps working if the crab restarts.
+            let _ = std::process::Command::new("python").arg("-I").arg(dir.join("server.py")).creation_flags(0x0800_0000).spawn();
+            if !(0..50).any(|_| { std::thread::sleep(std::time::Duration::from_millis(100)); up() }) { return }
+        }
+        let mut clients = 0;
+        if let (Some(n), Ok(token)) = (name, std::fs::read_to_string(dir.join("token.txt"))) {
+            let body = serde_json::json!({ "name": n }).to_string();
+            if let Ok(mut s) = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)) {
+                let _ = write!(s, "POST /api/open HTTP/1.0\r\nHost: 127.0.0.1:{STUDIO_PORT}\r\nX-Studio-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", token.trim(), body.len());
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                let json = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                clients = serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| v["clients"].as_u64()).unwrap_or(0);
+            }
+        }
+        unsafe {
+            let win = FindWindowW(null(), w("Crab Studio").as_ptr());
+            if clients == 0 || win.is_null() {
+                let args = w(&format!("--app=http://127.0.0.1:{STUDIO_PORT}/ --window-size=1180,820"));
+                ShellExecuteW(null_mut(), w("open").as_ptr(), w("msedge.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+            } else {
+                ShowWindow(win, SW_RESTORE);
+                SetForegroundWindow(win);
+            }
+        }
+    });
+}
+
+/// Runs a project command from the chat; returns the crab's reply.
+fn project_command(c: projects::Cmd) -> String {
+    let names = projects::list(&data_path("studio"));
+    let listing = || if names.is_empty() { "No projects yet. Say \"start a project working on…\" and I'll open one in Studio.".to_string() }
+        else { format!("Your projects: {}.", names.join(", ")) };
+    match c {
+        projects::Cmd::Start(said) => {
+            let name = names.iter().find(|n| projects::slug(n) == projects::slug(&said)).cloned().unwrap_or_else(|| projects::title(&said));
+            open_studio(Some(name.clone()));
+            format!("Opening **{name}** in Studio: Claude Code with its own folder and memory, so it picks up where you left off.")
+        }
+        projects::Cmd::Open(said) => match projects::find(&names, &said) {
+            Some(name) => { open_studio(Some(name.clone())); format!("Opening **{name}** in Studio.") }
+            None => format!("I couldn't find a project called \"{said}\". {}", listing()),
+        },
+        projects::Cmd::Leave => "Projects live in the Studio window, so this chat is always the main one.".into(),
+        projects::Cmd::List => listing(),
+    }
+}
+
+/// The projects menu (header dropdown and the crab's right-click): 200 opens Studio, 201.. a project, 299 new.
+/// Lets native popup menus follow the Windows app theme (dark menus in dark mode) instead of always-white ones.
+/// Uses uxtheme's undocumented SetPreferredAppMode (ordinal 135) + FlushMenuThemes (136); harmless if missing.
+unsafe fn dark_menus() {
+    let ux = LoadLibraryW(w("uxtheme.dll").as_ptr());
+    if ux.is_null() { return; }
+    if let Some(f) = GetProcAddress(ux, 135 as *const u8) {
+        let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+        set(1); // AllowDark: follow the system theme
+    }
+    if let Some(f) = GetProcAddress(ux, 136 as *const u8) {
+        let flush: unsafe extern "system" fn() = std::mem::transmute(f);
+        flush();
+    }
+}
+
+unsafe fn project_menu() -> (HMENU, Vec<String>) {
+    dark_menus();
+    let menu = CreatePopupMenu();
+    let names = projects::list(&data_path("studio"));
+    AppendMenuW(menu, MF_STRING, 200, w("Open Studio").as_ptr());
+    if !names.is_empty() { AppendMenuW(menu, MF_SEPARATOR, 0, null()); }
+    for (i, n) in names.iter().take(90).enumerate() {
+        AppendMenuW(menu, MF_STRING, 201 + i, w(&n.replace('&', "&&")).as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, 299, w("New project\u{2026}").as_ptr());
+    (menu, names)
+}
+
+unsafe fn pick_project(cmd: usize, names: &[String]) {
+    match cmd {
+        200 => open_studio(None),
+        201..=298 => if let Some(n) = names.get(cmd - 201) { open_studio(Some(n.clone())) },
+        299 => {
+            show_answer();
+            let t = "start a project working on ";
+            SetWindowTextW(FLY_INPUT.get(), w(t).as_ptr());
+            SetFocus(FLY_INPUT.get());
+            SendMessageW(FLY_INPUT.get(), EM_SETSEL, t.len(), t.len() as isize);
+        }
+        _ => {}
+    }
+}
+
+/// The "Clear" button: empties the chat and starts a fresh session, so the model forgets it too.
+unsafe fn clear_chat() {
+    if WORKING.get() { return }
+    voice::stop();
+    jobs::swap_history(Vec::new());
+    SESSION_ID.lock().unwrap().clear();
+    render_answer();
+    InvalidateRect(FLY.get(), null(), 0);
+}
+
+fn fly_title_rect(rc: RECT) -> RECT { RECT { left: px(34.0), top: px(8.0), right: rc.right - px(84.0), bottom: px(32.0) } }
+fn fly_clear_rect(rc: RECT) -> RECT { RECT { left: rc.right - px(76.0), top: px(8.0), right: rc.right - px(14.0), bottom: px(32.0) } }
 /// Wraps the input box's wndproc to draw the "Ask Claude…" hint while it's empty (no comctl v6 cue banner).
 unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_ERASEBKGND {
+        // The box is a little taller than a line of text: without this, Windows fills the spare row with the
+        // default (white) window colour, a 1 px white line under the text.
+        let mut rc: RECT = zeroed();
+        GetClientRect(h, &mut rc);
+        fill(wp as HDC, rc, theme().pill);
+        return 1;
+    }
     let r = CallWindowProcW(EDIT_PROC.get(), h, m, wp, lp);
     if m == WM_PAINT && GetWindowTextLengthW(h) == 0 {
         let dc = GetDC(h);
@@ -1551,6 +1820,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_ERASEBKGND => 1,
         WM_TIMER if wp == RESTART_TIMER => { restart(); 0 }
         WM_TIMER if wp == ANIM_TIMER => { anim_step(); 0 }
+        WM_TIMER if wp == WAKE_TIMER => {
+            KillTimer(h, WAKE_TIMER);
+            if LISTENING.replace(false) { VOICED.set(true); submit(false) }
+            0
+        }
         WM_BOOT => {
             let text = std::mem::take(&mut *BOOT_TEXT.lock().unwrap());
             if bubble().is_none() { set_ping(text, String::new(), "\u{E73E}", 4) } // check mark
@@ -1566,9 +1840,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         0x031D /* WM_CLIPBOARDUPDATE */ if h == BAR.get() => { on_clipboard(); 0 }
         WM_WAKE => {
             if fullscreen_busy() { return 0 }
+            voice::stop(); // talking over the crab shuts it up
+            if !setting("DingOff") { voice::ding() } // "I'm listening"
             ShowWindow(BAR.get(), SW_SHOWNOACTIVATE);
             focus_input();
-            LISTENING.set(IsWindowVisible(EDIT.get()) != 0);
+            LISTENING.set(true); // ears up, even if a reply is still on screen
             InvalidateRect(EDIT.get(), null(), 1); // "Listening…" hint
             WAVE_UNTIL.set(FRAME.get() + 18);
             animate(&HOP_AT);
@@ -1588,7 +1864,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                         focus_input();
                         SendMessageW(EDIT.get(), EM_SETSEL, q.encode_utf16().count(), -1); // caret at the end
                     } else {
-                        submit(false);
+                        // Keep listening a moment with the question showing, so you see what he heard; typing cancels.
+                        LISTENING.set(true);
+                        SetTimer(BAR.get(), WAKE_TIMER, 700, None);
                     }
                 }
             }
@@ -1669,6 +1947,24 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else if WAVE_UNTIL.get() < FRAME.get() { WAVE_UNTIL.set(FRAME.get() + 18) }
             0
         }
+        WM_LBUTTONDOWN if h == FLY.get() => {
+            let y = ((lp >> 16) as i16) as i32;
+            let mut rc: RECT = zeroed();
+            GetClientRect(h, &mut rc);
+            if VIEW.get() == 0 && y < px(FLY_TOP_PAD) - px(6.0) {
+                let (tr, cr) = (fly_title_rect(rc), fly_clear_rect(rc));
+                if x >= cr.left { clear_chat() }
+                else if x < tr.right {
+                    let (menu, names) = project_menu();
+                    let mut pt = POINT { x: tr.left, y: tr.bottom };
+                    ClientToScreen(h, &mut pt);
+                    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, h, null());
+                    DestroyMenu(menu);
+                    pick_project(cmd as usize, &names);
+                }
+            }
+            0
+        }
         WM_LBUTTONDOWN if on_crab => {
             let unread = jobs::with(0, |j| j.unread).unwrap_or(false);
             if IsWindowVisible(FLY.get()) != 0 { hide_fly() } // the crab toggles the chat
@@ -1690,10 +1986,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             AppendMenuW(menu, if has_answer { MF_STRING } else { MF_STRING | MF_GRAYED }, 2, w("Show last answer").as_ptr());
             let speaking = SPEAK.load(Ordering::Relaxed);
             AppendMenuW(menu, MF_STRING, 5, w("Attach files\u{2026}").as_ptr());
+            let (projects_menu, project_names) = project_menu();
+            AppendMenuW(menu, MF_POPUP, projects_menu as usize, w("Projects").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let listening = WAKE_CHILD.lock().unwrap().is_some();
             AppendMenuW(menu, if listening { MF_STRING | MF_CHECKED } else { MF_STRING }, 6, w("Listen for \u{201C}Hey Claude\u{201D}").as_ptr());
-            AppendMenuW(menu, if speaking { MF_STRING | MF_CHECKED } else { MF_STRING }, 4, w("Speak replies").as_ptr());
+            AppendMenuW(menu, if speaking { MF_STRING | MF_CHECKED } else { MF_STRING }, 4, w("Speak typed replies too").as_ptr());
+            let ding = !setting("DingOff");
+            AppendMenuW(menu, if ding { MF_STRING | MF_CHECKED } else { MF_STRING }, 8, w("Ding when it hears \u{201C}Hey Claude\u{201D}").as_ptr());
             let phone = setting_str("TelegramChat").is_some();
             let phone_on = phone && !setting("PhoneOff");
             AppendMenuW(menu, MF_STRING | if phone_on { MF_CHECKED } else { 0 } | if phone { 0 } else { MF_GRAYED }, 7, w("Agent results to phone when away").as_ptr());
@@ -1713,7 +2013,13 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 1 => focus_input(),
                 2 => show_answer(),
                 3 => { QUITTING.set(true); DestroyWindow(h); }
-                4 => { SPEAK.store(!speaking, Ordering::Relaxed); set_setting("SpeakReplies", !speaking); }
+                4 => {
+                    SPEAK.store(!speaking, Ordering::Relaxed);
+                    set_setting("SpeakReplies", !speaking);
+                    if speaking { voice::stop() } else { voice::start(data_path(""), &voice_name()) } // (start: no-op if running)
+                }
+                8 => set_setting("DingOff", ding),
+                c @ 200..=299 => pick_project(c as usize, &project_names),
                 5 => pick_files(),
                 7 => set_setting("PhoneOff", phone_on),
                 6 => {
@@ -1885,6 +2191,62 @@ fn render_hero(path: &str) -> std::io::Result<()> {
     }
 }
 
+/// The Telegram bot wears what the desktop crab wears: when his outfit changes (at most every 20 minutes, so we
+/// don't hammer Telegram), render a portrait and hand it to avatar.ps1, which sets the bot's profile photo.
+unsafe fn update_avatar() {
+    if setting_str("TelegramChat").is_none() || setting("AvatarOff") { return }
+    let now = OUTFIT.get();
+    if AVATAR.get().is_some_and(|(o, at)| o == now || at.elapsed().as_secs() < 20 * 60) { return }
+    AVATAR.set(Some((now, std::time::Instant::now())));
+    let bmp = std::env::temp_dir().join("crab-avatar.bmp");
+    let script = data_path("avatar.ps1");
+    if render_avatar(&bmp.to_string_lossy()).is_err() || std::fs::write(&script, include_str!("avatar.ps1")).is_err() { return }
+    let log = data_path("avatar.log");
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg("-Bmp").arg(&bmp)
+            .creation_flags(0x0800_0000).output();
+        let line = match out {
+            Ok(o) => format!("{} {}{}", life::unix_now(), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")),
+            Err(e) => format!("{} {e}", life::unix_now()),
+        };
+        let _ = std::fs::write(log, line + "\n");
+    });
+}
+
+/// 512x512 portrait of the crab as he looks right now (outfit, weather, time of day) for the Telegram bot.
+fn render_avatar(path: &str) -> std::io::Result<()> {
+    let (wd, ht, c) = (512, 512, 22);
+    unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, wd, ht);
+        ReleaseDC(null_mut(), screen);
+        SelectObject(dc, bmp);
+        let night = late_night();
+        fill(dc, RECT { left: 0, top: 0, right: wd, bottom: ht }, if night { rgb(20, 22, 38) } else { rgb(36, 36, 44) });
+        // A soft orange glow behind him (Telegram crops to a circle, so keep him central).
+        for (r, col) in [(200, rgb(52, 40, 40)), (160, rgb(66, 46, 42)), (120, rgb(82, 52, 44))] {
+            let br = CreateSolidBrush(col);
+            let pen = CreatePen(PS_SOLID, 1, col);
+            let (ob, op) = (SelectObject(dc, br), SelectObject(dc, pen));
+            Ellipse(dc, wd / 2 - r, ht / 2 - r + 20, wd / 2 + r, ht / 2 + r + 20);
+            SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(br); DeleteObject(pen);
+        }
+        let (ox, oy) = ((wd - 16 * c) / 2, (ht - 11 * c) / 2 + 30);
+        draw_crab(dc, ox, oy, c, Pose::Idle, false, 0);
+        draw_moods(dc, ox, oy, c, Pose::Idle, false);
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: wd, biHeight: -ht, biPlanes: 1, biBitCount: 32, ..zeroed() };
+        let mut px_buf = vec![0u8; (wd * ht * 4) as usize];
+        GetDIBits(dc, bmp, 0, ht as u32, px_buf.as_mut_ptr() as *mut c_void, &mut bi, DIB_RGB_COLORS);
+        DeleteDC(dc);
+        DeleteObject(bmp);
+        write_bmp(path, wd, ht, &px_buf)
+    }
+}
+
 fn write_bmp(path: &str, wd: i32, ht: i32, px_buf: &[u8]) -> std::io::Result<()> {
     let mut f = Vec::with_capacity(54 + px_buf.len());
     f.extend_from_slice(b"BM");
@@ -1903,6 +2265,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--render") {
         if let (Some(g), Some(h)) = (args.get(2), args.get(3)) { let _ = render_gallery(g).and_then(|_| render_hero(h)); }
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--avatar") {
+        if let Some(p) = args.get(2) { let _ = render_avatar(p); } // preview the Telegram photo
         return;
     }
     if args.get(1).is_some_and(|a| a == "--ask") {
@@ -1927,6 +2293,8 @@ fn main() {
         SCALE.set(GetDpiForSystem() as f32 / 96.0);
         LIGHT.store(system_light_theme(), Ordering::Relaxed);
         SPEAK.store(setting("SpeakReplies"), Ordering::Relaxed);
+        // The voice loads while the crab boots: "Hey Claude" questions are always answered out loud.
+        if SPEAK.load(Ordering::Relaxed) || !setting("WakeWordOff") { voice::start(data_path(""), &voice_name()) }
         let t = theme();
         PILL_BR.set(CreateSolidBrush(t.pill));
         let face = w("Segoe UI Variable Text");
@@ -2009,7 +2377,7 @@ fn main() {
         FLY_INPUT.set(fi);
         layout_fly_input();
         DragAcceptFiles(fly, 1);
-        SetLayeredWindowAttributes(fly, 0, 255, LWA_ALPHA);
+        SetLayeredWindowAttributes(fly, 0, FLY_ALPHA, LWA_ALPHA);
 
         SetTimer(bar, 1, TICK_MS, None);
         ShowWindow(bar, SW_SHOWNOACTIVATE);
@@ -2037,12 +2405,19 @@ fn main() {
             // Typing after "Hey Claude" means the user took over: the spoken question is ignored.
             if msg.message == WM_KEYDOWN && hw == edit && key != VK_RETURN as usize && LISTENING.replace(false) {
                 InvalidateRect(edit, null(), 1);
+                end_follow_up();
             }
             if msg.message == WM_KEYDOWN && (hw == edit || hw == fi) && key == VK_RETURN as usize {
+                // Mid-reply, Enter queues the message; Ctrl+Enter stops the reply and sends it now.
+                let cut = WORKING.get() && GetKeyState(VK_CONTROL as i32) < 0;
                 submit(hw == fi);
+                if cut { interrupt() }
                 continue;
             }
             if msg.message == WM_KEYDOWN && key == VK_ESCAPE as usize && (hw == edit || hw == fe || hw == fi) {
+                // First Esc stops a reply that's still coming (and the talking); the next one closes.
+                if WORKING.get() { interrupt(); continue }
+                voice::stop();
                 if hw == edit { collapse_input() } else { hide_fly() }
                 continue;
             }
