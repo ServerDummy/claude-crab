@@ -9,6 +9,7 @@ mod jobs;
 mod life;
 mod md;
 mod projects;
+mod studio_window;
 mod voice;
 
 use std::cell::{Cell, RefCell};
@@ -1622,7 +1623,7 @@ unsafe fn speak_more(done: bool) {
 }
 
 /// Opens Crab Studio on project `name` (made if new; None = just the window). Starts its server if needed, asks
-/// an open Studio window to switch tabs, and opens the window (Chrome app mode: no tabs or address bar) if none is open.
+/// an open Studio window to switch tabs, and opens its native window (--studio) if none is open.
 fn open_studio(name: Option<String>) {
     std::thread::spawn(move || {
         use std::io::{Read, Write};
@@ -1653,8 +1654,8 @@ fn open_studio(name: Option<String>) {
         unsafe {
             let win = FindWindowW(null(), w("Crab Studio").as_ptr());
             if clients == 0 || win.is_null() {
-                let args = w(&format!("--app=http://127.0.0.1:{STUDIO_PORT}/ --window-size=1180,820"));
-                ShellExecuteW(null_mut(), w("open").as_ptr(), w("chrome.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+                // Its own native window (studio_window.rs), not a browser.
+                if let Ok(me) = std::env::current_exe() { let _ = std::process::Command::new(me).args(["--studio", &format!("http://127.0.0.1:{STUDIO_PORT}/")]).spawn(); }
             } else {
                 ShowWindow(win, SW_RESTORE);
                 SetForegroundWindow(win);
@@ -2269,6 +2270,10 @@ fn main() {
     }
     if args.get(1).is_some_and(|a| a == "--avatar") {
         if let Some(p) = args.get(2) { let _ = render_avatar(p); } // preview the Telegram photo
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--studio") {
+        studio_window::run(args.get(2).map(String::as_str).unwrap_or("http://127.0.0.1:43217/"));
         return;
     }
     if args.get(1).is_some_and(|a| a == "--ask") {
