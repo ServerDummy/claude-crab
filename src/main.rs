@@ -56,15 +56,29 @@ static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
 
 /// Claude plan usage. `back` is when a maxed-out limit resets ("7:10 PM"), None while there's room left.
 #[derive(Debug, PartialEq)]
-struct Usage { session: f32, week: f32, back: Option<String> }
+struct Usage { session: f32, week: f32, back: Option<String>, session_reset: String, week_reset: String }
 
-/// Parses the poller's "<session %> <week %> [reset time]" line.
+/// Parses the poller's "<session %>|<week %>|<back if maxed>|<session reset>|<week reset>" line.
 fn parse_usage(s: &str) -> Option<Usage> {
-    let mut it = s.trim().splitn(3, ' ');
+    let mut it = s.trim().split('|').map(str::trim);
     let session = it.next()?.parse().ok()?;
     let week = it.next()?.parse().ok()?;
-    let back = it.next().map(str::trim).filter(|b| !b.is_empty()).map(String::from);
-    Some(Usage { session, week, back })
+    let back = it.next().filter(|b| !b.is_empty()).map(String::from);
+    let session_reset = it.next().unwrap_or_default().to_string();
+    let week_reset = it.next().unwrap_or_default().to_string();
+    Some(Usage { session, week, back, session_reset, week_reset })
+}
+
+/// Hovering the bar: "Session 62% ↻ 9:40 PM · Week 40% ↻ Wed 3 PM" (↻ = when it resets).
+
+/// Longest first; the hover shows the first one that fits.
+fn usage_texts(u: &Usage) -> Vec<String> {
+    let when = |r: &str| if r.is_empty() { String::new() } else { format!(" \u{21BB} {r}") }; // ↻ = resets at
+    vec![
+        format!("Session {:.0}%{} \u{00B7} Week {:.0}%{}", u.session, when(&u.session_reset), u.week, when(&u.week_reset)),
+        format!("Session {:.0}%{} \u{00B7} Week {:.0}%", u.session, when(&u.session_reset), u.week),
+        format!("{:.0}%{} \u{00B7} wk {:.0}%", u.session, when(&u.session_reset), u.week),
+    ]
 }
 static PART_PENDING: AtomicBool = AtomicBool::new(false); // coalesces streamed pieces into one repaint
 static CONTEXT: Mutex<String> = Mutex::new(String::new()); // what the user was looking at when they summoned the crab
@@ -81,6 +95,7 @@ const ANIM_TIMER: usize = 3; // 15 ms while something is animating
 const PING_JOB: u64 = u64::MAX; // bubble ids that aren't jobs
 const CLIP_JOB: u64 = u64::MAX - 1;
 const FILE_JOB: u64 = u64::MAX - 2;
+const USAGE_JOB: u64 = u64::MAX - 3;
 const THINKING: &str = "Thinking";
 static ATTACH: Mutex<Vec<String>> = Mutex::new(Vec::new()); // files for the next question
 static LAST_TURN: Mutex<Option<std::time::Instant>> = Mutex::new(None); // for warming the session up
@@ -170,6 +185,7 @@ thread_local! {
     static PILL_BR: Cell<HBRUSH> = Cell::new(null_mut());
     static FONT: Cell<HFONT> = Cell::new(null_mut());
     static BOLD: Cell<HFONT> = Cell::new(null_mut());
+    static SMALL: Cell<HFONT> = Cell::new(null_mut()); // bubbles that don't quite fit shrink instead of "…"
     static SCALE: Cell<f32> = Cell::new(1.0);
     static FRAME: Cell<u32> = Cell::new(1);
     static WAVE_UNTIL: Cell<u32> = Cell::new(30); // wave hello on launch
@@ -373,6 +389,9 @@ unsafe fn icon_text(dc: HDC, x: i32, right: i32, p: RECT, icon: &str, text: &str
     let mut ir = RECT { left: x, right: x + px(16.0), ..p };
     DrawTextW(dc, w(icon).as_ptr(), -1, &mut ir, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
     SelectObject(dc, FONT.get());
+    let mut need = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    DrawTextW(dc, w(text).as_ptr(), -1, &mut need, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+    if need.right > right - x - px(17.0) { SelectObject(dc, SMALL.get()); }
     SetTextColor(dc, col);
     let mut tr = RECT { left: x + px(17.0), right, ..p };
     DrawTextW(dc, w(text).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -428,6 +447,7 @@ unsafe fn open_bubble() {
             }
         }
         FILE_JOB => focus_input(),
+        USAGE_JOB => {}
         CLIP_JOB => {
             if let Some((q, text)) = CLIP_PENDING.with_borrow_mut(|c| c.take()) {
                 *CLIP_NOTE.lock().unwrap() = text.chars().take(6000).collect();
@@ -483,10 +503,11 @@ unsafe fn draw_moods(dc: HDC, ox: i32, oy: i32, c: i32, pose: Pose, wave: bool) 
         Some(life::Sky::Rain | life::Sky::Storm) => {
             if idle && !wave { // umbrella held in his left claw
                 r(2, -1, 1, 6, rgb(120, 120, 128));
-                r(-1, -2, 7, 1, rgb(70, 130, 220));
-                r(0, -3, 5, 1, rgb(70, 130, 220));
+                r(-2, -2, 9, 1, rgb(70, 130, 220));
+                r(-1, -3, 7, 1, rgb(70, 130, 220));
+                r(1, -4, 3, 1, rgb(70, 130, 220));
             }
-            for (i, x) in [15, 9, 15, 12].iter().enumerate() { r(*x, ((f / 2 + i as u32 * 3) % 3) as i32 - 2, 1, 1, rgb(120, 180, 255)) }
+            for (i, x) in [7, 10, 13].iter().enumerate() { r(*x, ((f / 2 + i as u32 * 2) % 4) as i32 - 3, 1, 1, rgb(120, 180, 255)) } // falling past his head
             if SKY.get() == Some(life::Sky::Storm) && f % 90 < 2 { r(15, 0, 1, 3, rgb(255, 230, 90)) } // lightning
         }
         Some(life::Sky::Snow) => {
@@ -521,10 +542,11 @@ unsafe fn draw_outfit(dc: HDC, ox: i32, oy: i32, c: i32, outfit: life::Outfit, f
     use life::Outfit::*;
     let r = |x: i32, y: i32, ww: i32, hh: i32, col: u32| fill(dc, RECT { left: ox + x * c, top: oy + y * c, right: ox + (x + ww) * c, bottom: oy + (y + hh) * c }, col);
     let (dark, grey, white) = (rgb(40, 40, 46), rgb(150, 150, 160), rgb(240, 240, 245));
+    let band = rgb(120, 120, 132);
     let headphones = |cups: u32| {
-        r(4, 0, 8, 1, dark);
-        r(3, 1, 1, 1, dark);
-        r(12, 1, 1, 1, dark);
+        r(4, 0, 8, 1, band);
+        r(3, 1, 1, 1, band);
+        r(12, 1, 1, 1, band);
         r(2, 2, 1, 3, cups);
         r(13, 2, 1, 3, cups);
     };
@@ -575,12 +597,16 @@ unsafe fn draw_outfit(dc: HDC, ox: i32, oy: i32, c: i32, outfit: life::Outfit, f
 }
 
 fn is_december() -> bool {
+    if RENDERING.load(Ordering::Relaxed) { return false }
     let mut st = unsafe { zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>() };
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
     st.wMonth == 12
 }
 
+static RENDERING: AtomicBool = AtomicBool::new(false); // --render: daytime, no season, so each tile shows its own look
+
 fn late_night() -> bool {
+    if RENDERING.load(Ordering::Relaxed) { return false }
     let h = (life::unix_now() + life::local_offset()).rem_euclid(86_400) / 3600;
     !(5..23).contains(&h)
 }
@@ -698,7 +724,8 @@ $r = Invoke-RestMethod https://api.anthropic.com/api/oauth/usage -TimeoutSec 20 
 -Headers @{ Authorization = \"Bearer $($c.accessToken)\"; 'anthropic-beta' = 'oauth-2025-04-20' }; \
 $back = if ($r.seven_day.utilization -ge 100) { [DateTimeOffset]::Parse($r.seven_day.resets_at).LocalDateTime.ToString('ddd h:mm tt') } \
 elseif ($r.five_hour.utilization -ge 100) { [DateTimeOffset]::Parse($r.five_hour.resets_at).LocalDateTime.ToString('h:mm tt') }; \
-\"$($r.five_hour.utilization) $($r.seven_day.utilization) $back\"";
+$at = { param($x, $f) if ($x.resets_at) { [DateTimeOffset]::Parse($x.resets_at).LocalDateTime.ToString($f) } }; \
+\"$($r.five_hour.utilization)|$($r.seven_day.utilization)|$back|$(& $at $r.five_hour 'h:mm tt')|$(& $at $r.seven_day 'ddd h tt')\"";
 unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
@@ -1629,7 +1656,17 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_MOUSEMOVE if on_crab => {
-            if WAVE_UNTIL.get() < FRAME.get() { WAVE_UNTIL.set(FRAME.get() + 18) }
+            let mut rc: RECT = zeroed();
+            GetClientRect(h, &mut rc);
+            let on_bar = ((lp >> 16) as i16 as i32) > rc.bottom * 3 / 4; // the usage bar under him
+            if on_bar && (bubble().is_none() || BUBBLE_JOB.get() == USAGE_JOB) {
+                let texts = USAGE.lock().unwrap().as_ref().map(usage_texts);
+                if let Some(text) = texts.map(|v| v.iter().find(|t| bubble_fits(t)).unwrap_or(&v[2]).clone()) {
+                    if bubble().is_none() { set_bubble(USAGE_JOB, text, FRAME.get() + 25) }
+                    else { BUBBLE_UNTIL.set(FRAME.get() + 25) } // stays while you hover, ~2 s after
+                    BUBBLE_ICON.set("\u{E9D9}"); // gauge
+                }
+            } else if WAVE_UNTIL.get() < FRAME.get() { WAVE_UNTIL.set(FRAME.get() + 18) }
             0
         }
         WM_LBUTTONDOWN if on_crab => {
@@ -1751,8 +1788,123 @@ fn forward_ask(path: &str) {
     }
 }
 
+/// `--render <file.bmp>`: draws the crab's poses and outfits into one image for the README.
+fn render_gallery(path: &str) -> std::io::Result<()> {
+    use life::{Outfit, Sky};
+    RENDERING.store(true, Ordering::Relaxed);
+    let tiles: [(&str, Pose, Outfit, Option<Sky>, bool); 15] = [
+        ("Idle", Pose::Idle, Outfit::None, None, false),
+        ("Waving hi", Pose::Idle, Outfit::None, None, true),
+        ("Working", Pose::Typing, Outfit::None, None, false),
+        ("Listening", Pose::Listen, Outfit::None, None, false),
+        ("Out of usage", Pose::Watch, Outfit::None, None, false),
+        ("Coding", Pose::Idle, Outfit::Coder, None, false),
+        ("Music", Pose::Idle, Outfit::Music, None, false),
+        ("Videos", Pose::Idle, Outfit::Video, None, false),
+        ("Chatting", Pose::Idle, Outfit::Chat, None, false),
+        ("Gaming", Pose::Idle, Outfit::Gamer, None, false),
+        ("Docs", Pose::Idle, Outfit::Office, None, false),
+        ("Design", Pose::Idle, Outfit::Artist, None, false),
+        ("December", Pose::Idle, Outfit::Santa, None, false),
+        ("Late night", Pose::Idle, Outfit::Nightcap, None, false),
+        ("Rainy day", Pose::Idle, Outfit::None, Some(Sky::Rain), false),
+    ];
+    let (c, tw, th, cols) = (9, 230, 200, 5);
+    let (wd, ht) = (tw * cols, th * ((tiles.len() as i32 + cols - 1) / cols));
+    unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, wd, ht);
+        ReleaseDC(null_mut(), screen);
+        SelectObject(dc, bmp);
+        fill(dc, RECT { left: 0, top: 0, right: wd, bottom: ht }, rgb(24, 24, 28));
+        let label = CreateFontW(-18, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w("Segoe UI").as_ptr());
+        SelectObject(dc, label);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, rgb(200, 200, 208));
+        FRAME.set(10); // eyes open
+        for (i, (name, pose, outfit, sky, wave)) in tiles.into_iter().enumerate() {
+            let (x, y) = ((i as i32 % cols) * tw, (i as i32 / cols) * th);
+            fill(dc, RECT { left: x + 8, top: y + 8, right: x + tw - 8, bottom: y + th - 8 }, rgb(36, 36, 42));
+            OUTFIT.set(outfit);
+            SKY.set(sky);
+            let (ox, oy) = (x + (tw - 16 * c) / 2, y + 48);
+            draw_crab(dc, ox, oy, c, pose, wave, 0);
+            draw_moods(dc, ox, oy, c, pose, wave);
+            let mut r = RECT { left: x, top: y + th - 46, right: x + tw, bottom: y + th - 14 };
+            DrawTextW(dc, w(name).as_ptr(), -1, &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        }
+        // 32-bit top-down BMP straight from the bitmap.
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: wd, biHeight: -ht, biPlanes: 1, biBitCount: 32, ..zeroed() };
+        let mut px_buf = vec![0u8; (wd * ht * 4) as usize];
+        GetDIBits(dc, bmp, 0, ht as u32, px_buf.as_mut_ptr() as *mut c_void, &mut bi, DIB_RGB_COLORS);
+        DeleteDC(dc);
+        DeleteObject(bmp);
+        DeleteObject(label);
+        write_bmp(path, wd, ht, &px_buf)
+    }
+}
+
+/// The README's banner: the crab and a speech bubble, the way he sits on the taskbar.
+fn render_hero(path: &str) -> std::io::Result<()> {
+    let (wd, ht, c) = (1080, 220, 11);
+    unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, wd, ht);
+        ReleaseDC(null_mut(), screen);
+        SelectObject(dc, bmp);
+        fill(dc, RECT { left: 0, top: 0, right: wd, bottom: ht }, rgb(24, 24, 28));
+        fill(dc, RECT { left: 0, top: ht - 26, right: wd, bottom: ht }, rgb(36, 36, 42)); // the taskbar
+        OUTFIT.set(life::Outfit::Coder);
+        SKY.set(None);
+        FRAME.set(10);
+        let (ox, oy) = (40, 60);
+        draw_crab(dc, ox, oy, c, Pose::Idle, true, 0);
+        draw_moods(dc, ox, oy, c, Pose::Idle, true);
+        let pill = RECT { left: 250, top: 70, right: wd - 40, bottom: 150 };
+        round_pill(dc, pill, rgb(44, 44, 52), rgb(70, 70, 80));
+        let font = CreateFontW(-32, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w("Segoe UI").as_ptr());
+        SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, ORANGE);
+        let mut r = RECT { left: pill.left + 36, ..pill };
+        DrawTextW(dc, w("\u{273B}").as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        SetTextColor(dc, rgb(236, 236, 240));
+        let mut r = RECT { left: pill.left + 80, ..pill };
+        DrawTextW(dc, w("Hey! Press the Copilot key, ask me anything.").as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: wd, biHeight: -ht, biPlanes: 1, biBitCount: 32, ..zeroed() };
+        let mut px_buf = vec![0u8; (wd * ht * 4) as usize];
+        GetDIBits(dc, bmp, 0, ht as u32, px_buf.as_mut_ptr() as *mut c_void, &mut bi, DIB_RGB_COLORS);
+        DeleteDC(dc);
+        DeleteObject(bmp);
+        DeleteObject(font);
+        write_bmp(path, wd, ht, &px_buf)
+    }
+}
+
+fn write_bmp(path: &str, wd: i32, ht: i32, px_buf: &[u8]) -> std::io::Result<()> {
+    let mut f = Vec::with_capacity(54 + px_buf.len());
+    f.extend_from_slice(b"BM");
+    f.extend_from_slice(&(54 + px_buf.len() as u32).to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f.extend_from_slice(&54u32.to_le_bytes());
+    for v in [40i32, wd, -ht] { f.extend_from_slice(&v.to_le_bytes()) }
+    f.extend_from_slice(&1u16.to_le_bytes());
+    f.extend_from_slice(&32u16.to_le_bytes());
+    f.extend_from_slice(&[0u8; 24]);
+    f.extend_from_slice(px_buf);
+    std::fs::write(path, f)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--render") {
+        if let (Some(g), Some(h)) = (args.get(2), args.get(3)) { let _ = render_gallery(g).and_then(|_| render_hero(h)); }
+        return;
+    }
     if args.get(1).is_some_and(|a| a == "--ask") {
         if let Some(p) = args.get(2) { forward_ask(p) }
         return;
@@ -1779,6 +1931,7 @@ fn main() {
         PILL_BR.set(CreateSolidBrush(t.pill));
         let face = w("Segoe UI Variable Text");
         FONT.set(CreateFontW(-px(14.0), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()));
+        SMALL.set(CreateFontW(-px(12.0), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()));
         BOLD.set(CreateFontW(-px(15.0), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()));
 
         register_autostart();
@@ -1906,7 +2059,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{attach_label, gist, inline_text, parse_usage, segment, split_marker, with_context, with_files, Usage};
+    use super::{attach_label, gist, inline_text, parse_usage, segment, split_marker, with_context, with_files};
 
     #[test]
     fn only_short_single_line_replies_go_inline() {
@@ -1921,8 +2074,10 @@ mod tests {
 
     #[test]
     fn usage_line_parses_with_and_without_reset() {
-        assert_eq!(parse_usage("80 16 \r\n"), Some(Usage { session: 80.0, week: 16.0, back: None }));
-        assert_eq!(parse_usage("100 40 7:10 PM"), Some(Usage { session: 100.0, week: 40.0, back: Some("7:10 PM".into()) }));
+        let u = parse_usage("80|16||9:40 PM|Wed 3:00 PM\r\n").unwrap();
+        assert_eq!((u.session, u.week, u.back.as_deref()), (80.0, 16.0, None));
+        assert_eq!(super::usage_texts(&u)[0], "Session 80% \u{21BB} 9:40 PM \u{00B7} Week 16% \u{21BB} Wed 3:00 PM");
+        assert_eq!(parse_usage("100|40|7:10 PM||").unwrap().back.as_deref(), Some("7:10 PM"));
         assert_eq!(parse_usage(""), None);
         assert_eq!(parse_usage("oops"), None);
     }

@@ -3,4 +3,5 @@
 /graphify-out
 CLAUDE.md
 *.png
+!docs/*.png
 *.log

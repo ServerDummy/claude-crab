@@ -1,5 +1,7 @@
 # Claude Crab
 
+<p align="center"><img src="docs/hero.png" alt="The pixel crab on the taskbar, waving, with a speech bubble" width="760"></p>
+
 A tiny pixel crab that lives in the corner of your Windows taskbar and puts an AI assistant one keypress away.
 
 Press the **Copilot key** (or click the crab), type or say what you need, and the crab answers beside itself or in a small chat window. Simple questions get a quick reply from a fast model. Bigger jobs go to a background agent, which shows up as its own mini crab working next to the main one.
@@ -31,6 +33,8 @@ Written in Rust against raw Win32: one small native exe, no Electron and no web 
 
 **Personality**
 - A usage bar under the crab. When you hit your limit he checks his watch and shows when it resets.
+<p align="center"><img src="docs/gallery.png" alt="The crab's poses and outfits: idle, waving, working, listening, out of usage, coding, music, videos, chatting, gaming, docs, design, December, late night, rainy day" width="860"></p>
+
 - Outfits and props follow what you're doing:
 
   | You're... | He has |
@@ -125,7 +129,7 @@ These are in `%LOCALAPPDATA%\Programs\ClaudeCrab\`:
 | `src/md.rs` | markdown to RTF for the chat window |
 | `src/wake.ps1` | the offline "Hey Claude" listener |
 
-Run the tests with `cargo test`.
+Run the tests with `cargo test`. Regenerate the pictures in `docs/` with `claude-taskbar.exe --render gallery.bmp hero.bmp` (then save them as PNG).
 
 ---
 
