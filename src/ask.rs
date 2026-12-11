@@ -13,6 +13,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const AGENT_MODEL: &str = "openclaw/crab";
 /// Long enough for real multi-step tasks on the PC, short enough that the crab isn't stuck "thinking" forever.
 const TIMEOUT: Duration = Duration::from_secs(300);
+/// Hard cap on one reply, even if the gateway keeps the stream open with keep-alives but never finishes.
+const MAX_TURN: Duration = Duration::from_secs(900);
 
 fn home() -> PathBuf { std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| ".".into()) }
 
@@ -55,7 +57,22 @@ pub fn ask(question: &str, session: &str, model: Option<&str>, mut on_text: impl
         body.len()
     )
     .map_err(|e| e.to_string())?;
-    parse_sse(BufReader::new(s), &mut on_text)
+    // Watchdog: closes the socket at MAX_TURN so the read always ends and the "thinking" state always clears.
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(w) = s.try_clone() {
+        let t = timed_out.clone();
+        std::thread::spawn(move || {
+            if stop_rx.recv_timeout(MAX_TURN) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                t.store(true, std::sync::atomic::Ordering::Release);
+                let _ = w.shutdown(std::net::Shutdown::Both);
+            }
+        });
+    }
+    let r = parse_sse(BufReader::new(s), &mut on_text);
+    let _ = stop_tx.send(());
+    let r = if timed_out.load(std::sync::atomic::Ordering::Acquire) { Err("the agent took too long; stopped waiting (it may still be working)".into()) } else { r };
+    r
 }
 
 /// Reads an HTTP/1.0 response carrying an OpenAI-style SSE stream, feeding text deltas to `on_text`.
@@ -145,3 +162,4 @@ mod tests {
         assert!(run("").0.is_err());
     }
 }
+
