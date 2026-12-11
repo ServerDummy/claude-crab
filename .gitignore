@@ -1,0 +1,6 @@
+/target
+/.claude
+/graphify-out
+CLAUDE.md
+*.png
+*.log
